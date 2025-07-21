@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  equation-solver-api:
+    build: .
+    container_name: equation-explainer-api
+    ports:
+      - "8000:8000"
+    environment:
+      - EQUATION_SOLVER_MODEL=google/flan-t5-base
+      - CUDA_VISIBLE_DEVICES=0  # If you have GPU
+    volumes:
+      - ./models:/app/models
+      - ./dataset:/app/dataset
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Optional: Jupyter notebook server for development
+  notebook:
+    build: .
+    container_name: equation-explainer-notebook
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./notebooks:/app/notebooks
+      - ./src:/app/src
+      - ./dataset:/app/dataset
+    command: jupyter notebook --ip=0.0.0.0 --port=8888 --no-browser --allow-root
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
