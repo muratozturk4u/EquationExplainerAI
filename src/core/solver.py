@@ -1,12 +1,14 @@
-"""Main equation solver using transformer models and symbolic math"""
+"""Main equation solver using specialized mathematical reasoning models"""
 
 import sympy as sp
 from typing import Dict, List, Optional, Union, Tuple
 from dataclasses import dataclass
 import torch
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 import re
 from enum import Enum
+import json
+import time
 
 class ProblemType(Enum):
     LINEAR_EQUATION = "linear_equation"
@@ -30,25 +32,82 @@ class Solution:
     confidence: float = 1.0
     alternative_methods: Optional[List[Dict]] = None
     visualizations: Optional[List[str]] = None
+    model_used: Optional[str] = None
+    solving_time: Optional[float] = None
+    verified: bool = False
 
 class EquationSolver:
-    """Main solver that combines symbolic math with neural models"""
+    """High-performance mathematical reasoning solver using specialized models"""
     
-    def __init__(self, model_name: str = "google/flan-t5-large"):
-        self.model_name = model_name
+    # Model priority list for best performance
+    MODEL_PRIORITY = [
+        "deepseek-ai/deepseek-math-7b-instruct",
+        "meta-math/MetaMath-7B-V1.0", 
+        "TIGER-Lab/MAmmoTH-7B",
+        "WizardLM/WizardMath-7B-V1.0",
+        "EleutherAI/llemma_7b"
+    ]
+    
+    def __init__(self, model_name: Optional[str] = None, use_quantization: bool = True):
+        self.model_name = model_name or self.MODEL_PRIORITY[0]
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.use_quantization = use_quantization and torch.cuda.is_available()
         self._load_model()
+        self._setup_prompts()
         
     def _load_model(self):
-        """Load the transformer model for solution generation"""
-        try:
-            self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-            self.model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name).to(self.device)
-            self.model.eval()
-        except Exception as e:
-            print(f"Warning: Could not load model {self.model_name}. Using symbolic solver only.")
+        """Load specialized mathematical reasoning model with optimization"""
+        model_loaded = False
+        
+        # Try loading preferred model first, then fallback to others
+        models_to_try = [self.model_name] if self.model_name in self.MODEL_PRIORITY else self.MODEL_PRIORITY
+        
+        for model_name in models_to_try:
+            try:
+                print(f"Loading mathematical reasoning model: {model_name}")
+                
+                # Configure quantization for efficiency
+                if self.use_quantization:
+                    bnb_config = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_compute_dtype=torch.bfloat16
+                    )
+                    
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        model_name,
+                        quantization_config=bnb_config,
+                        device_map="auto",
+                        trust_remote_code=True
+                    )
+                else:
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        model_name,
+                        torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                        device_map="auto" if torch.cuda.is_available() else None,
+                        trust_remote_code=True
+                    )
+                
+                self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+                if self.tokenizer.pad_token is None:
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+                    
+                self.model.eval()
+                self.current_model = model_name
+                model_loaded = True
+                print(f"Successfully loaded: {model_name}")
+                break
+                
+            except Exception as e:
+                print(f"Could not load {model_name}: {str(e)}")
+                continue
+        
+        if not model_loaded:
+            print("Warning: No mathematical model could be loaded. Using symbolic solver only.")
             self.model = None
             self.tokenizer = None
+            self.current_model = None
     
     def identify_problem_type(self, problem: str) -> ProblemType:
         """Identify the type of mathematical problem"""
@@ -78,23 +137,31 @@ class EquationSolver:
                 
         return ProblemType.UNKNOWN
     
-    def solve(self, problem: str, detail_level: str = "detailed", language: str = "en") -> Solution:
-        """Main solving method that routes to appropriate solver"""
+    def solve(self, problem: str, detail_level: str = "detailed", language: str = "en", 
+              use_tools: bool = True, max_retries: int = 2) -> Solution:
+        """High-performance solving with specialized mathematical models"""
+        start_time = time.time()
         problem_type = self.identify_problem_type(problem)
         
-        # Try symbolic solving first
-        symbolic_result = self._solve_symbolically(problem, problem_type)
-        
-        # Enhance with neural model if available
-        if self.model and self.tokenizer:
-            neural_steps = self._generate_neural_explanation(problem, symbolic_result)
-        else:
-            neural_steps = None
+        # Use neural model for complex problems, symbolic for simple ones
+        if self.model and self.tokenizer and problem_type not in [ProblemType.LINEAR_EQUATION]:
+            # Generate solution using specialized model
+            neural_result = self._solve_with_neural_model(problem, problem_type, use_tools)
             
-        # Combine results
-        solution = self._combine_solutions(
-            problem, problem_type, symbolic_result, neural_steps, detail_level
-        )
+            # Verify with symbolic solver if possible
+            if problem_type in [ProblemType.LINEAR_EQUATION, ProblemType.QUADRATIC_EQUATION]:
+                symbolic_result = self._solve_symbolically(problem, problem_type)
+                solution = self._verify_and_combine(neural_result, symbolic_result, problem, problem_type)
+            else:
+                solution = neural_result
+        else:
+            # Fallback to symbolic solver
+            symbolic_result = self._solve_symbolically(problem, problem_type)
+            solution = self._create_solution_from_symbolic(symbolic_result, problem, problem_type)
+        
+        # Add performance metrics
+        solution.solving_time = time.time() - start_time
+        solution.model_used = self.current_model or "symbolic_solver"
         
         return solution
     
@@ -281,56 +348,186 @@ class EquationSolver:
             
         return {"error": "Could not parse equation", "steps": []}
     
-    def _generate_neural_explanation(self, problem: str, symbolic_result: Dict) -> List[Dict]:
-        """Use neural model to generate natural language explanations"""
+    def _setup_prompts(self):
+        """Setup model-specific prompts for mathematical reasoning"""
+        self.prompts = {
+            "deepseek-math": {
+                "system": "You are a mathematical problem solver. Solve step-by-step.",
+                "format": "Problem: {problem}\n\nLet me solve this step-by-step:\n"
+            },
+            "metamath": {
+                "system": "Solve the following mathematical problem with detailed steps.",
+                "format": "Question: {problem}\n\nSolution:\n"
+            },
+            "mammoth": {
+                "system": "You are MAmmoTH, a mathematical reasoning model.",
+                "format": "Problem: {problem}\n\nI'll solve this using a {approach} approach:\n"
+            },
+            "wizardmath": {
+                "system": "Below is a math problem. Solve it step by step.",
+                "format": "Problem: {problem}\n\nSolution:\n"
+            },
+            "llemma": {
+                "system": "Prove or solve the following mathematical statement.",
+                "format": "Statement: {problem}\n\nProof/Solution:\n"
+            }
+        }
+    
+    def _solve_with_neural_model(self, problem: str, problem_type: ProblemType, 
+                                use_tools: bool = True) -> Solution:
+        """Solve using specialized mathematical reasoning model"""
         if not self.model or not self.tokenizer:
-            return []
+            return None
             
-        prompt = f"Explain step by step how to solve: {problem}"
+        # Select appropriate prompt based on model
+        model_key = None
+        for key in self.prompts:
+            if key in self.current_model.lower():
+                model_key = key
+                break
         
+        if not model_key:
+            model_key = "metamath"  # Default prompt
+            
+        # Prepare prompt
+        prompt_config = self.prompts[model_key]
+        
+        # For MAmmoTH, decide between CoT and PoT
+        if model_key == "mammoth":
+            approach = "program-of-thought" if problem_type in [ProblemType.CALCULUS, ProblemType.GEOMETRY] else "chain-of-thought"
+            prompt = prompt_config["format"].format(problem=problem, approach=approach)
+        else:
+            prompt = prompt_config["format"].format(problem=problem)
+            
+        # Add tool use instruction if enabled
+        if use_tools and "deepseek" in self.current_model.lower():
+            prompt += "\nYou can use Python code to help solve this problem if needed.\n"
+        
+        # Tokenize and generate
         inputs = self.tokenizer(prompt, return_tensors="pt", max_length=512, truncation=True)
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
         
         with torch.no_grad():
             outputs = self.model.generate(
                 **inputs,
-                max_length=512,
-                num_beams=4,
-                temperature=0.7,
-                do_sample=True
+                max_new_tokens=1024,
+                temperature=0.1,  # Low temperature for accuracy
+                do_sample=True,
+                top_p=0.95,
+                pad_token_id=self.tokenizer.pad_token_id
             )
             
-        explanation = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
+        response = self.tokenizer.decode(outputs[0][inputs['input_ids'].shape[1]:], skip_special_tokens=True)
         
-        # Parse explanation into steps
-        steps = []
-        for i, line in enumerate(explanation.split('\n')):
-            if line.strip():
-                steps.append({
-                    "step": f"Step {i+1}",
-                    "explanation": line.strip()
-                })
-                
-        return steps
+        # Parse response into solution
+        return self._parse_model_response(response, problem, problem_type)
     
-    def _combine_solutions(self, problem: str, problem_type: ProblemType, 
-                          symbolic_result: Dict, neural_steps: List[Dict],
-                          detail_level: str) -> Solution:
-        """Combine symbolic and neural results into final solution"""
+    def _parse_model_response(self, response: str, problem: str, problem_type: ProblemType) -> Solution:
+        """Parse specialized model response into structured solution"""
+        steps = []
+        lines = response.strip().split('\n')
+        current_step = {}
+        step_number = 1
+        final_answer = None
+        
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+                
+            # Detect step markers
+            if any(marker in line.lower() for marker in ['step', '1.', '2.', '3.', 'first', 'second', 'then', 'finally']):
+                if current_step:
+                    steps.append(current_step)
+                current_step = {
+                    "step": f"Step {step_number}",
+                    "explanation": line
+                }
+                step_number += 1
+            
+            # Detect mathematical expressions
+            elif any(op in line for op in ['=', '+', '-', '*', '/', '^', '√']):
+                if current_step:
+                    current_step["expression"] = line
+                else:
+                    current_step = {
+                        "step": f"Step {step_number}",
+                        "expression": line,
+                        "explanation": "Mathematical operation"
+                    }
+                    step_number += 1
+            
+            # Detect answer
+            elif any(marker in line.lower() for marker in ['answer:', 'therefore', 'solution:', 'result:', '∴']):
+                if current_step:
+                    steps.append(current_step)
+                # Extract numerical answer
+                import re
+                numbers = re.findall(r'-?\d+\.?\d*', line)
+                if numbers:
+                    final_answer = numbers[-1]
+                else:
+                    final_answer = line.split(':')[-1].strip() if ':' in line else line
+            
+            # Add to current step explanation
+            elif current_step:
+                current_step["explanation"] = current_step.get("explanation", "") + " " + line
+        
+        # Add final step if exists
+        if current_step:
+            steps.append(current_step)
+        
+        # Extract answer if not found
+        if not final_answer and steps:
+            last_step = steps[-1]
+            if "expression" in last_step:
+                # Try to extract from expression
+                expr = last_step["expression"]
+                if "=" in expr:
+                    final_answer = expr.split("=")[-1].strip()
+        
+        return Solution(
+            problem=problem,
+            problem_type=problem_type,
+            steps=steps,
+            final_answer=final_answer or "See solution steps",
+            confidence=0.9,  # High confidence for specialized models
+            model_used=self.current_model
+        )
+    
+    def _verify_and_combine(self, neural_solution: Solution, symbolic_result: Dict, 
+                           problem: str, problem_type: ProblemType) -> Solution:
+        """Verify neural solution with symbolic solver and combine results"""
+        if not neural_solution:
+            return self._create_solution_from_symbolic(symbolic_result, problem, problem_type)
+            
+        # Check if answers match
+        symbolic_answer = symbolic_result.get("answer")
+        if symbolic_answer is not None:
+            # Convert to comparable format
+            try:
+                neural_val = float(neural_solution.final_answer) if neural_solution.final_answer.replace('.','').replace('-','').isdigit() else None
+                symbolic_val = float(symbolic_answer) if isinstance(symbolic_answer, (int, float)) else None
+                
+                if neural_val and symbolic_val:
+                    if abs(neural_val - symbolic_val) < 0.001:
+                        neural_solution.confidence = 0.99  # Very high confidence
+                        neural_solution.verified = True
+                    else:
+                        # Answers don't match, prefer symbolic for simple problems
+                        if problem_type in [ProblemType.LINEAR_EQUATION, ProblemType.QUADRATIC_EQUATION]:
+                            return self._create_solution_from_symbolic(symbolic_result, problem, problem_type)
+            except:
+                pass
+                
+        return neural_solution
+    
+    def _create_solution_from_symbolic(self, symbolic_result: Dict, problem: str, 
+                                      problem_type: ProblemType) -> Solution:
+        """Create solution from symbolic solver result"""
         steps = symbolic_result.get("steps", [])
-        
-        # Add neural explanations if available
-        if neural_steps and detail_level == "detailed":
-            for step in steps:
-                # Find matching neural explanation
-                for neural_step in neural_steps:
-                    if any(keyword in neural_step["explanation"].lower() 
-                          for keyword in step["step"].lower().split()):
-                        step["detailed_explanation"] = neural_step["explanation"]
-                        break
-        
-        # Extract answer
         answer = symbolic_result.get("answer")
+        
         if isinstance(answer, list) and len(answer) == 1:
             answer = answer[0]
             
@@ -341,5 +538,6 @@ class EquationSolver:
             final_answer=str(answer) if answer is not None else "No solution found",
             symbolic_solution=str(symbolic_result.get("solution", "")),
             numerical_solution=answer if isinstance(answer, (int, float, list)) else None,
-            confidence=0.95 if "error" not in symbolic_result else 0.3
+            confidence=0.95 if "error" not in symbolic_result else 0.3,
+            model_used="symbolic_solver"
         )
